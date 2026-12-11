@@ -4,7 +4,7 @@ title: Site URL migration
 
 Here is an example of how to move your comments after your posts are moved, from `https://example.org/blog/<slug>` to `https://example.org/post/<slug>` in that example.
 
-Remap exports the site's comments, clears the site and imports them back with the new addresses, so a failure in the middle leaves the site incomplete: make a [backup](https://remark42.com/docs/backup/backup/) first. Afterwards every comment is marked as imported, and the stored hashes of the voters' IP addresses are gone, so the same-IP vote restriction (`VOTES_IP`) starts afresh.
+Remap exports the site's comments and imports them back with the new addresses through an atomic replacement transaction, so a failure rolls the comment buckets back to their previous state. Make a [backup](https://remark42.com/docs/backup/backup/) first for an independent copy. Afterwards every comment is marked as imported, and the stored hashes of the voters' IP addresses are gone, so the same-IP vote restriction (`VOTES_IP`) starts afresh.
 
 ## Rules file
 

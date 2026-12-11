@@ -7,9 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -80,7 +78,7 @@ func TestNative_Import(t *testing.T) {
 
 	b.AdminStore = admin.NewStaticStore("12345", nil, []string{}, "")
 	r := Native{DataStore: b}
-	size, err := r.Import(strings.NewReader(inp), "radio-t")
+	size, err := r.ImportReplacement(strings.NewReader(inp), "radio-t")
 	assert.NoError(t, err)
 	assert.Equal(t, 2, size)
 
@@ -119,17 +117,17 @@ func TestNative_ImportSkipsCommentsOfAnotherSite(t *testing.T) {
 	{"id":"c2","text":"another site","user":{"name":"user name","id":"user1"},"locator":{"site":"other","url":"https://other.com"},"time":"2017-12-20T15:18:23-06:00"}`
 
 	size, err := (&Native{DataStore: b}).Import(strings.NewReader(inp), "radio-t")
-	require.EqualError(t, err, "failed to save 1 comments")
-	assert.Equal(t, 1, size)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `comment c2 belongs to site "other", not "radio-t"`)
+	assert.Equal(t, 0, size, "a rejected batch is not partially counted")
 
 	comments, err := b.Last("radio-t", 10, time.Time{}, store.User{})
 	require.NoError(t, err)
-	require.Len(t, comments, 1)
-	assert.Equal(t, "c1", comments[0].ID)
+	assert.Empty(t, comments, "no record from the rejected batch is written")
 
 	comments, err = b.Last("other", 10, time.Time{}, store.User{})
 	require.NoError(t, err)
-	assert.Empty(t, comments, "nothing is written into the site the import did not clear")
+	assert.Empty(t, comments, "a record of another site is never written there")
 }
 
 func TestNative_ImportRefusesBackupOfAnotherSite(t *testing.T) {
@@ -178,7 +176,7 @@ func TestNative_ImportOlderBackups(t *testing.T) {
 		inp := `{"version":1,"users":[{"id":"user3","blocked":{"status":true,"until":"2100-01-01T00:00:00Z"}}],"posts":[]}` + "\n" +
 			`{"id":"c1","text":"own site","user":{"name":"user name","id":"user1"},` +
 			`"locator":{"site":"radio-t","url":"https://radio-t.com/3"},"time":"2017-12-20T15:18:22-06:00"}`
-		size, err := (&Native{DataStore: b}).Import(strings.NewReader(inp), "radio-t")
+		size, err := (&Native{DataStore: b}).ImportReplacement(strings.NewReader(inp), "radio-t")
 		require.NoError(t, err)
 		assert.Equal(t, 1, size)
 		comments, err := b.Last("radio-t", 10, time.Time{}, store.User{})
@@ -192,7 +190,7 @@ func TestNative_ImportOlderBackups(t *testing.T) {
 		b := prep(t)
 		inp := `{"version":1,"users":[{"id":"user3","blocked":{"status":true,"until":"2100-01-01T00:00:00Z"}}],` +
 			`"posts":[{"url":"https://radio-t.com/2","read_only":true}]}`
-		size, err := (&Native{DataStore: b}).Import(strings.NewReader(inp), "radio-t")
+		size, err := (&Native{DataStore: b}).ImportReplacement(strings.NewReader(inp), "radio-t")
 		require.NoError(t, err)
 		assert.Equal(t, 0, size)
 		comments, err := b.Last("radio-t", 10, time.Time{}, store.User{})
@@ -224,7 +222,7 @@ func TestNative_ImportOlderBackups(t *testing.T) {
 	for _, tt := range unknown {
 		t.Run("first comment unreadable, "+tt.name, func(t *testing.T) {
 			b := prep(t)
-			_, err := (&Native{DataStore: b}).Import(strings.NewReader(head+tt.first), "radio-t")
+			_, err := (&Native{DataStore: b}).ImportReplacement(strings.NewReader(head+tt.first), "radio-t")
 			require.ErrorIs(t, err, ErrSiteUnknown)
 			comments, err := b.Last("radio-t", 10, time.Time{}, store.User{})
 			require.NoError(t, err)
@@ -248,7 +246,7 @@ func TestNative_ExportImportKeepsSiteThroughMapper(t *testing.T) {
 	require.NoError(t, json.NewDecoder(bytes.NewReader(mapped)).Decode(&m))
 	assert.Equal(t, "radio-t", m.Site, "the remapped header still names the site")
 
-	size, err := (&Native{DataStore: b}).Import(bytes.NewReader(mapped), "radio-t")
+	size, err := (&Native{DataStore: b}).ImportReplacement(bytes.NewReader(mapped), "radio-t")
 	require.NoError(t, err, "a remap restores into the site it exported")
 	assert.Equal(t, 2, size)
 }
@@ -265,9 +263,9 @@ func TestNative_ImportWithMapperBadRecord(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			b := prep(t)
 			inp := `{"version":1}` + "\n" + good + "\n" + tt.bad + "\n" + strings.ReplaceAll(good, `"c1"`, `"c3"`) + "\n"
-			size, err := (&Native{DataStore: b}).Import(WithMapper(strings.NewReader(inp), mapper), "radio-t")
+			size, err := (&Native{DataStore: b}).ImportReplacement(WithMapper(strings.NewReader(inp), mapper), "radio-t")
 			require.Error(t, err, "a record the mapper can't read fails the import")
-			assert.Equal(t, 1, size)
+			assert.Equal(t, 0, size, "the failed batch commits no record")
 		})
 	}
 }
@@ -287,7 +285,7 @@ func TestNative_ImportWithMapper(t *testing.T) {
 
 	b.AdminStore = admin.NewStaticStore("12345", nil, []string{}, "")
 	r := Native{DataStore: b}
-	size, err := r.Import(mappedReader, "radio-t")
+	size, err := r.ImportReplacement(mappedReader, "radio-t")
 	assert.NoError(t, err)
 	assert.Equal(t, 2, size)
 
@@ -339,11 +337,12 @@ func TestNative_ImportManyWithError(t *testing.T) {
 	b.AdminStore = admin.NewStaticStore("12345", nil, []string{}, "")
 	r := Native{DataStore: b}
 	n, err := r.Import(buf, "radio-t")
-	assert.EqualError(t, err, "failed to save 2 comments")
-	assert.Equal(t, 100, n)
-	comments, err := b.Find(store.Locator{SiteID: "radio-t", URL: "https://radio-t.com"}, "time", store.User{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `comment  belongs to site "", not "radio-t"`)
+	assert.Equal(t, 0, n)
+	comments, err := b.FindRaw(store.Locator{SiteID: "radio-t", URL: "https://radio-t.com"})
 	assert.NoError(t, err)
-	assert.Equal(t, 100, len(comments))
+	assert.Equal(t, 1, len(comments), "the seed comment stays when the batch is rejected")
 }
 
 // makes new boltdb, put two records
@@ -391,49 +390,37 @@ func TestNative_ImportMalformedStream(t *testing.T) {
 	{"id":"c1","text":"some text","user":{"name":"user name","id":"user1"},"locator":{"site":"radio-t","url":"https://radio-t.com"},"time":"2017-12-20T15:18:22-06:00"}
 	` + tt.tail
 
-			type result struct {
-				size int
-				err  error
-			}
-			done := make(chan result, 1)
-			go func() {
-				r := Native{DataStore: b}
-				size, err := r.Import(strings.NewReader(inp), "radio-t")
-				done <- result{size, err}
-			}()
-			var res result
-			require.Eventually(t, func() bool {
-				select {
-				case res = <-done:
-					return true
-				default:
-					return false
-				}
-			}, 30*time.Second, 10*time.Millisecond, "import of a malformed stream must finish")
+			size, err := (&Native{DataStore: b}).Import(strings.NewReader(inp), "radio-t")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "can't decode comment after 1 records")
+			assert.Equal(t, 0, size)
 
-			require.Error(t, res.err)
-			assert.Contains(t, res.err.Error(), "can't decode comment after 1 records")
-			assert.NotContains(t, res.err.Error(), "failed to save")
-			assert.Equal(t, 1, res.size)
-			assert.True(t, b.IsVerified("radio-t", "user1"), "metas are restored")
+			comments, err := b.FindRaw(store.Locator{SiteID: "radio-t", URL: "https://radio-t.com"})
+			require.NoError(t, err)
+			assert.Len(t, comments, 1, "the seed comment on this post stays")
+			assert.False(t, b.IsVerified("radio-t", "user1"), "metadata from a rejected batch is not applied")
 		})
 	}
 }
 
-func TestNative_ImportRestoresMetasWhenCommentRejected(t *testing.T) {
+func TestNative_ImportRejectsInvalidBatchAtomically(t *testing.T) {
 	b := prep(t)
 
-	inp := `{"version":1,"users":[{"id":"user1","blocked":{"status":false},"verified":true},{"id":"user2","blocked":{"status":true,"until":"2100-01-01T00:00:00Z"}}],"posts":[{"url":"https://radio-t.com","read_only":true}]}
+	inp := `{"version":1,"users":[{"id":"user1","blocked":{"status":false,"until":"0001-01-01T00:00:00Z"},"verified":true},{"id":"user2","blocked":{"status":true,"until":"2100-01-01T00:00:00Z"}}],"posts":[{"url":"https://radio-t.com","read_only":true}]}
 	{"id":"c1","text":"some text","user":{"name":"user name","id":"user1"},"locator":{"site":"radio-t","url":"https://radio-t.com"},"time":"2017-12-20T15:18:22-06:00"}
 	{}`
 
-	r := Native{DataStore: b}
-	size, err := r.Import(strings.NewReader(inp), "radio-t")
-	require.EqualError(t, err, "failed to save 1 comments")
-	assert.Equal(t, 1, size)
-	assert.True(t, b.IsVerified("radio-t", "user1"), "verified flag restored")
-	assert.True(t, b.IsBlocked("radio-t", "user2"), "block restored")
-	assert.True(t, b.IsReadOnly(store.Locator{SiteID: "radio-t", URL: "https://radio-t.com"}), "read-only post restored")
+	size, err := (&Native{DataStore: b}).Import(strings.NewReader(inp), "radio-t")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `comment  belongs to site "", not "radio-t"`)
+	assert.Equal(t, 0, size)
+	assert.False(t, b.IsVerified("radio-t", "user1"), "verified flag is not applied to a rejected batch")
+	assert.False(t, b.IsBlocked("radio-t", "user2"), "block is not applied to a rejected batch")
+	assert.False(t, b.IsReadOnly(store.Locator{SiteID: "radio-t", URL: "https://radio-t.com"}), "read-only flag is not applied")
+
+	comments, err := b.FindRaw(store.Locator{SiteID: "radio-t", URL: "https://radio-t.com"})
+	require.NoError(t, err)
+	assert.Len(t, comments, 1, "the original seed comment stays")
 }
 
 func TestNative_ImportKeepsCommentsOfReadOnlyPost(t *testing.T) {
@@ -446,7 +433,7 @@ func TestNative_ImportKeepsCommentsOfReadOnlyPost(t *testing.T) {
 	buf := &bytes.Buffer{}
 	_, err := (&Native{DataStore: b}).Export(buf, "radio-t")
 	require.NoError(t, err)
-	size, err := (&Native{DataStore: b}).Import(buf, "radio-t")
+	size, err := (&Native{DataStore: b}).ImportReplacement(buf, "radio-t")
 	require.NoError(t, err)
 	assert.Equal(t, 2, size)
 
@@ -466,7 +453,7 @@ func TestNative_ImportKeepsCommentsWithRestrictedWords(t *testing.T) {
 
 	// both stored comments hold a word restricted after they were written
 	b.RestrictedWordsMatcher = service.NewRestrictedWordsMatcher(service.StaticRestrictedWordsLister{Words: []string{"text*"}})
-	size, err := (&Native{DataStore: b}).Import(buf, "radio-t")
+	size, err := (&Native{DataStore: b}).ImportReplacement(buf, "radio-t")
 	require.NoError(t, err)
 	assert.Equal(t, 2, size)
 }
@@ -480,19 +467,14 @@ func TestNative_ImportSkipsRecordWithWrongValue(t *testing.T) {
 	{"id":"c3","text":"text 3","user":{"name":"user name","id":"user1"},"locator":{"site":"radio-t","url":"https://radio-t.com"},"time":"not a time"}
 	{"id":"c4","text":"text 4","user":{"name":"user name","id":"user1"},"locator":{"site":"radio-t","url":"https://radio-t.com"},"time":"2017-12-20T15:18:25-06:00"}`
 
-	r := Native{DataStore: b}
-	size, err := r.Import(strings.NewReader(inp), "radio-t")
-	require.EqualError(t, err, "failed to save 2 comments")
-	assert.Equal(t, 2, size)
+	size, err := (&Native{DataStore: b}).Import(strings.NewReader(inp), "radio-t")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "can't decode comment record 2")
+	assert.Equal(t, 0, size)
 
-	comments, err := b.Find(store.Locator{SiteID: "radio-t", URL: "https://radio-t.com"}, "time", store.User{})
+	comments, err := b.FindRaw(store.Locator{SiteID: "radio-t", URL: "https://radio-t.com"})
 	require.NoError(t, err)
-	ids := make([]string, 0, len(comments))
-	for _, c := range comments {
-		ids = append(ids, c.ID)
-	}
-	assert.Equal(t, []string{"c1", "c4"}, ids, "records after a wrong value are restored")
-	assert.True(t, b.IsVerified("radio-t", "user1"))
+	assert.Len(t, comments, 1, "no record from the invalid stream is committed")
 }
 
 func TestNative_ExportKeepsStoredComments(t *testing.T) {
@@ -563,7 +545,7 @@ func TestNative_ImportClearsBlockedMarkInComments(t *testing.T) {
 	{"id":"c1","text":"some text","user":{"name":"user name","id":"user1","block":true},"locator":{"site":"radio-t","url":"https://radio-t.com"},"votes":{"user3":true},"score":1,"time":"2017-12-20T15:18:22-06:00"}`
 
 	r := Native{DataStore: b}
-	size, err := r.Import(strings.NewReader(inp), "radio-t")
+	size, err := r.ImportReplacement(strings.NewReader(inp), "radio-t")
 	require.NoError(t, err)
 	assert.Equal(t, 1, size)
 
@@ -610,7 +592,7 @@ func TestNative_ExportImportKeepsEachUsersDetails(t *testing.T) {
 	assert.Contains(t, buf.String(), `"github_account":"github_account"`, "the github account goes into the export")
 	// the restore has to bring the record back, not find it left in the store
 	require.NoError(t, b.DeleteUserDetail("radio-t", "github_login", engine.UserGithubAccount))
-	_, err = r.Import(buf, "radio-t")
+	_, err = r.ImportReplacement(buf, "radio-t")
 	require.NoError(t, err)
 
 	account, err := b.GetUserGithubAccount("radio-t", "github_login")
@@ -630,66 +612,4 @@ func TestNative_ExportImportKeepsEachUsersDetails(t *testing.T) {
 	tg, err = b.GetUserTelegram("radio-t", "user2")
 	require.NoError(t, err)
 	assert.Empty(t, tg, "email-only user has no telegram after restore")
-}
-
-// import reads a record only when a writer is free for it, so a slow store holds back the reading
-// of the export instead of piling decoded records up in memory
-func TestNative_ImportWaitsForFreeWriter(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		st := &blockingStore{release: make(chan struct{})}
-		pr, pw := io.Pipe()
-		var sent atomic.Int32 // records the import has read from the pipe
-		go func() {
-			_, _ = io.WriteString(pw, `{"version":1}`+"\n")
-			for i := range 10 {
-				rec := fmt.Sprintf(`{"id":"%d","locator":{"site":"radio-t","url":"https://radio-t.com"}}`+"\n", i)
-				if _, err := io.WriteString(pw, rec); err != nil {
-					return
-				}
-				sent.Add(1)
-			}
-			_ = pw.Close()
-		}()
-
-		var size int
-		var err error
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			size, err = (&Native{DataStore: st, Concurrent: 2}).Import(pr, "radio-t")
-		}()
-
-		synctest.Wait()
-		assert.Equal(t, int32(2), st.started.Load(), "two writes run")
-		assert.Equal(t, int32(3), sent.Load(), "one more record is read, then reading waits for a free writer")
-
-		close(st.release)
-		<-done
-		require.NoError(t, err)
-		assert.Equal(t, 10, size)
-		assert.Equal(t, int32(10), st.started.Load())
-	})
-}
-
-// blockingStore is a nativeStore whose Create waits until release is closed
-type blockingStore struct {
-	release chan struct{}
-	started atomic.Int32
-}
-
-func (s *blockingStore) Create(c store.Comment) (string, error) {
-	s.started.Add(1)
-	<-s.release
-	return c.ID, nil
-}
-
-func (*blockingStore) FindRaw(store.Locator) ([]store.Comment, error)  { return nil, nil }
-func (*blockingStore) List(string, int, int) ([]store.PostInfo, error) { return nil, nil }
-func (*blockingStore) DeleteAll(string) error                          { return nil }
-func (*blockingStore) Metas(string) ([]service.UserMetaData, []service.PostMetaData, error) {
-	return nil, nil, nil
-}
-
-func (*blockingStore) SetMetas(string, []service.UserMetaData, []service.PostMetaData) error {
-	return nil
 }

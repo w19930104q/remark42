@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sync"
-	"sync/atomic"
 
 	log "github.com/go-pkgz/lgr"
 
@@ -17,14 +15,12 @@ import (
 )
 
 const nativeVersion = 1
-const defaultConcurrent = 8
 
 // Native implements exporter and importer for internal store format
 // {"version": 1, comments:[{...}\n,{}], meta: {meta}}
 // each comments starts from the new line
 type Native struct {
-	DataStore  nativeStore
-	Concurrent int
+	DataStore nativeStore
 }
 
 // nativeStore is the part of the data store a backup reads and a restore writes: the comments as stored,
@@ -214,101 +210,4 @@ func (h nativeHead) source() (string, error) {
 func CheckNativeSite(r io.Reader, siteID string) error {
 	_, err := readNativeHead(json.NewDecoder(r), siteID)
 	return err
-}
-
-// Import comments from json strings produced by Remark.Export. A backup made from another site, or one whose
-// header names no site and whose first comment can't be read for one, is refused before anything is written.
-func (n *Native) Import(reader io.Reader, siteID string) (size int, err error) {
-	dec := json.NewDecoder(reader)
-	head, err := readNativeHead(dec, siteID)
-	if err != nil {
-		return 0, err
-	}
-	m := head.meta
-
-	if e := n.DataStore.DeleteAll(siteID); e != nil {
-		return 0, e
-	}
-
-	var failed, total, comments int64
-	var decodeErr error
-
-	concurrent := defaultConcurrent
-	if n.Concurrent > 0 {
-		concurrent = n.Concurrent
-	}
-	// a slot is taken before a record's write starts, so reading waits while all writers are busy
-	slots := make(chan struct{}, concurrent)
-	var wg sync.WaitGroup
-
-	// next returns the record readNativeHead read first, then the ones after it
-	pending := true
-	next := func() (rec json.RawMessage, err error) {
-		if pending {
-			pending = false
-			return head.first, head.firstErr
-		}
-		err = dec.Decode(&rec)
-		return rec, err
-	}
-
-	for {
-		// read each record as raw JSON first: the decoder can't move past a syntax error or a truncated record
-		// and returns it again on every call, while a well-formed record with a wrong value is skipped below
-		var rec json.RawMessage
-		if rec, err = next(); err != nil {
-			if err != io.EOF {
-				decodeErr = fmt.Errorf("can't decode comment after %d records: %w", total, err)
-			}
-			break
-		}
-		total++
-		comment := store.Comment{}
-		if err = json.Unmarshal(rec, &comment); err != nil {
-			atomic.AddInt64(&failed, 1)
-			log.Printf("[WARN] can't decode comment record %d, %s", total, err)
-			continue
-		}
-		// the site was cleared for siteID only, so a comment recorded for another site, in a backup whose
-		// header or first comment names siteID, would land in a site nobody cleared and whose cache nobody flushes
-		if comment.Locator.SiteID != siteID {
-			atomic.AddInt64(&failed, 1)
-			log.Printf("[WARN] comment %s belongs to site %q, not %q, skipped", comment.ID, comment.Locator.SiteID, siteID)
-			continue
-		}
-		comment.Imported = true
-		// exports made by earlier versions stored the blocked status of the time inside comments;
-		// it is kept in the users metadata, and leaving it in the comment marks the user blocked forever
-		comment.User.Blocked = false
-
-		// write comments in parallel
-		slots <- struct{}{}
-		wg.Go(func() {
-			defer func() { <-slots }()
-			if _, e := n.DataStore.Create(comment); e != nil {
-				atomic.AddInt64(&failed, 1)
-				log.Printf("[WARN] can't write comment %s on %s to store, %s", comment.ID, comment.Locator.URL, e)
-				return
-			}
-			num := atomic.AddInt64(&comments, 1)
-			if num%1000 == 0 {
-				log.Printf("[DEBUG] imported %d comments", num)
-			}
-		})
-	}
-
-	wg.Wait()
-	log.Printf("[INFO] imported %d comments from %d records", comments, total)
-
-	// metas are restored even when some comments failed, so blocks, verified users, read-only posts
-	// and user details are not lost because of one bad record
-	var errs []error
-	if decodeErr != nil {
-		errs = append(errs, decodeErr)
-	}
-	if failed > 0 {
-		errs = append(errs, fmt.Errorf("failed to save %d comments", failed))
-	}
-	errs = append(errs, n.DataStore.SetMetas(siteID, m.Users, m.Posts))
-	return int(comments), errors.Join(errs...)
 }

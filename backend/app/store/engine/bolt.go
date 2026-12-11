@@ -95,9 +95,8 @@ func (b *BoltDB) Create(comment store.Comment) (commentID string, err error) {
 	}
 
 	err = b.update(comment.Locator.SiteID, func(tx *bolt.Tx) (err error) {
-		var postBkt, lastBkt, userBkt *bolt.Bucket
-
-		if postBkt, err = b.makePostBucket(tx, comment.Locator.URL); err != nil {
+		postBkt, err := b.makePostBucket(tx, comment.Locator.URL)
+		if err != nil {
 			return err
 		}
 		// check if key already in store, reject doubles
@@ -105,33 +104,7 @@ func (b *BoltDB) Create(comment store.Comment) (commentID string, err error) {
 			return fmt.Errorf("key %s already in store", comment.ID)
 		}
 
-		// serialize comment to json []byte for bolt and save
-		if err = b.save(postBkt, comment.ID, comment); err != nil {
-			return fmt.Errorf("failed to put key %s to bucket %s: %w", comment.ID, comment.Locator.URL, err)
-		}
-
-		ref := b.makeRef(comment) // reference combines url and comment id
-
-		// add reference to comment to "last" bucket
-		lastBkt = tx.Bucket([]byte(lastBucketName))
-		if err = b.putRef(lastBkt, comment.Timestamp, ref); err != nil {
-			return fmt.Errorf("can't put reference %s to %s: %w", ref, lastBucketName, err)
-		}
-
-		// add reference to commentID to "users" bucket
-		if userBkt, err = b.getUserBucket(tx, comment.User.ID); err != nil {
-			return fmt.Errorf("can't get bucket %s: %w", comment.User.ID, err)
-		}
-		// put into individual user's bucket with ts as a key
-		if err = b.putRef(userBkt, comment.Timestamp, ref); err != nil {
-			return fmt.Errorf("failed to put user comment %s for %s: %w", comment.ID, comment.User.ID, err)
-		}
-
-		// set info with the count for post url
-		if _, err = b.setInfo(tx, comment); err != nil {
-			return fmt.Errorf("failed to set info for %s: %w", comment.Locator, err)
-		}
-		return nil
+		return b.storeCommentInTx(tx, postBkt, comment)
 	})
 
 	return comment.ID, err
@@ -821,21 +794,8 @@ func (b *BoltDB) deleteComment(bdb *bolt.DB, locator store.Locator, commentID st
 
 // deleteAll removes all top-level buckets for given siteID
 func (b *BoltDB) deleteAll(bdb *bolt.DB, siteID string) error {
-	// delete all buckets except blocked users
-	toDelete := []string{postsBucketName, lastBucketName, userBucketName, userDetailsBucketName, infoBucketName}
-
 	// delete top-level buckets
-	err := bdb.Update(func(tx *bolt.Tx) error {
-		for _, bktName := range toDelete {
-			if e := tx.DeleteBucket([]byte(bktName)); e != nil {
-				return fmt.Errorf("failed to delete top level bucket %s: %w", bktName, e)
-			}
-			if _, e := tx.CreateBucketIfNotExists([]byte(bktName)); e != nil {
-				return fmt.Errorf("failed to create top level bucket %s: %w", bktName, e)
-			}
-		}
-		return nil
-	})
+	err := bdb.Update(resetSiteCommentBuckets)
 
 	if err != nil {
 		return fmt.Errorf("failed to delete top level buckets from site %s: %w", siteID, err)

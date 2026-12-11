@@ -516,7 +516,7 @@ func TestWordPress_SameSecondCommentsBackAfterRestore(t *testing.T) {
 	size, err := (&Native{DataStore: dataStore}).Export(&backup, "testWP")
 	require.NoError(t, err)
 	assert.Equal(t, 3, size, "the backup holds every comment")
-	_, err = (&Native{DataStore: dataStore}).Import(&backup, "testWP")
+	_, err = (&Native{DataStore: dataStore}).ImportReplacement(&backup, "testWP")
 	require.NoError(t, err)
 	checkSameSecondComments(t, dataStore, []string{"1", "2", "3"}, 2)
 }

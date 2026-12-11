@@ -254,12 +254,25 @@ func (m *Migrator) remapCtrl(w http.ResponseWriter, r *http.Request) {
 				_ = c.Close()
 			}
 		}()
-		size, err := m.NativeImporter.Import(mapped, siteID)
+		size, err := importNativeForRemap(m.NativeImporter, mapped, siteID)
 		m.Cache.Flush(cache.Flusher(siteID).Scopes(siteID)) // a failed import may have changed the site's comments too
 		return size, err
 	})
 
 	_ = R.EncodeJSON(w, http.StatusAccepted, R.JSON{"status": "convert request accepted"})
+}
+
+// nativeReplacementImporter is implemented by the native backup importer's full-restore path.
+// URL remapping changes record locators and must replace the old post buckets instead of merging by ID.
+type nativeReplacementImporter interface {
+	ImportReplacement(r io.Reader, siteID string) (int, error)
+}
+
+func importNativeForRemap(importer migrator.Importer, r io.Reader, siteID string) (int, error) {
+	if replacement, ok := importer.(nativeReplacementImporter); ok {
+		return replacement.ImportReplacement(r, siteID)
+	}
+	return importer.Import(r, siteID)
 }
 
 // checkBackupSite refuses a native backup made from a site other than siteID, or one whose header names no site
