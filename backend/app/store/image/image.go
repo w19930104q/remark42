@@ -273,6 +273,55 @@ func (s *Service) SaveWithID(id string, r io.Reader) error {
 	return s.store.Save(id, img)
 }
 
+// PrepareExternalImage validates an image the proxy downloaded and, when width and height are
+// positive, returns it scaled to fit within them preserving the aspect ratio. With both limits
+// zero the validated original bytes are returned. maxSize is the same ServiceParams.MaxSize the
+// download path enforces, checked again here so this entry point alone can't be handed an
+// oversized body; resize then rejects a malformed image or one whose declared dimensions exceed
+// the safe pixel cap, so a "decompression bomb" external image never reaches a caller. A
+// non-positive maxSize means no byte-size limit.
+func PrepareExternalImage(data []byte, maxSize, maxWidth, maxHeight int) ([]byte, error) {
+	if maxSize <= 0 {
+		maxSize = len(data)
+	}
+	validated, err := readAndValidateImage(bytes.NewReader(data), maxSize)
+	if err != nil {
+		return nil, fmt.Errorf("can't load image: %w", err)
+	}
+	if maxWidth <= 0 || maxHeight <= 0 {
+		return validated, nil
+	}
+	resized := resize(validated, maxWidth, maxHeight)
+	if resized == nil {
+		return nil, fmt.Errorf("%w: malformed or exceeds %d-pixel safe limit", ErrImageRejected, maxImagePixels)
+	}
+	return resized, nil
+}
+
+// SaveExternal stores an image the proxy fetched and prepared directly in its permanent location,
+// outside the staging area the delayed commit of a comment manages. It is used for a thumbnail a
+// request generated: the write goes through the store's atomic Save+Commit, so a failed or
+// interrupted store leaves no partial file behind, and the next request can reuse the result.
+func (s *Service) SaveExternal(id string, img []byte) error {
+	elems := strings.Split(id, "/")
+	if len(elems) > 2 {
+		return fmt.Errorf("invalid image id %q", id)
+	}
+	for _, seg := range elems {
+		if !SafeIDSegment(seg) {
+			return fmt.Errorf("invalid image id %q", id)
+		}
+	}
+	if err := s.store.Save(id, img); err != nil {
+		return err
+	}
+	if err := s.store.Commit(id); err != nil {
+		_ = s.store.Delete(id) // never leave a thumbnail stranded in staging
+		return err
+	}
+	return nil
+}
+
 // SafeIDSegment reports whether seg can be one segment of an image id. It rejects empty and dot
 // segments, any "..", path separators and control characters, so an id built from untrusted
 // input can't resolve outside the image directories.
@@ -622,6 +671,10 @@ const maxImagePixels = 16 * 1024 * 1024
 // px would keep a core busy for hours. Encoders write about ten scans.
 const maxJPEGScans = 32
 
+// ErrImageRejected wraps the reasons an image is refused: a malformed body or declared dimensions
+// past the safe pixel cap, so callers can classify a refusal with errors.Is instead of message text.
+var ErrImageRejected = errors.New("image rejected")
+
 // prepareImage calls readAndValidateImage and resize on provided image.
 func (s *Service) prepareImage(r io.Reader) ([]byte, error) {
 	data, err := readAndValidateImage(r, s.MaxSize)
@@ -631,7 +684,7 @@ func (s *Service) prepareImage(r io.Reader) ([]byte, error) {
 
 	resized := resize(data, s.MaxWidth, s.MaxHeight)
 	if resized == nil {
-		return nil, fmt.Errorf("image rejected: malformed or exceeds %d-pixel safe limit", maxImagePixels)
+		return nil, fmt.Errorf("%w: malformed or exceeds %d-pixel safe limit", ErrImageRejected, maxImagePixels)
 	}
 	return resized, nil
 }

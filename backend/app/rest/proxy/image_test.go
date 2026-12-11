@@ -853,7 +853,8 @@ func startProxy(t *testing.T, img Image) *httptest.Server {
 	if img.Secret == "" {
 		img.Secret = testSecret
 	}
-	ts := httptest.NewServer(http.HandlerFunc(img.Handler))
+	built := NewImage(img, "remark42.example.com")
+	ts := httptest.NewServer(http.HandlerFunc(built.Handler))
 	t.Cleanup(ts.Close)
 	return ts
 }

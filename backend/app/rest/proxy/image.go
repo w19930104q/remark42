@@ -35,6 +35,20 @@ import (
 // it into a 400 (input rejected) instead of the generic 404 (fetch failed).
 var errInvalidUpstreamContentType = errors.New("invalid upstream content type")
 
+// errInvalidImageContent marks downloaded bytes that are not one of the image formats the proxy
+// is allowed to serve, so the handler answers with 415 instead of the generic fetch failure
+var errInvalidImageContent = errors.New("invalid image content")
+
+// NewImage builds a production proxy: it owns the semaphore every Handler call shares, so the
+// configured concurrency bound applies across requests rather than per call. ownHost is the host
+// of the remark42 origin, always treated as an allowed source.
+func NewImage(p Image, ownHost string) *Image {
+	p.fetchSlots = make(chan struct{}, maxConcurrentFetches)
+	p.ownHost = normalizeHost(ownHost)
+	p.flights = &flightGroup{}
+	return &p
+}
+
 // Image extracts image src from comment's html and provides proxy for them
 // this is needed to keep remark42 running behind of HTTPS serve all images via https
 type Image struct {
@@ -44,6 +58,11 @@ type Image struct {
 	CacheExternal bool
 	Timeout       time.Duration
 	ImageService  *image.Service
+	// AllowedHosts restricts the proxy to requests made from a page of one of the configured
+	// sites, checked against the Origin and Referer headers, so an external site can't embed
+	// remark42's signed image urls and use it as its image host. The remark42 origin always
+	// counts. Empty disables the check and keeps the proxy open to every caller.
+	AllowedHosts []string
 	// Secret keys the signatures of proxied image urls. Without it no url is signed and the handler serves none
 	Secret string
 	// Transport, if non-nil, is used as-is for outbound image fetches and is the
@@ -51,6 +70,10 @@ type Image struct {
 	// is installed, which refuses any private/reserved target, also through an
 	// outbound proxy, and resolves hostnames to defeat DNS rebinding.
 	Transport http.RoundTripper
+
+	fetchSlots chan struct{} // bounds concurrent upstream fetches, lazily created on first use
+	ownHost    string        // host of the remark42 origin, always an allowed source
+	flights    *flightGroup  // coalesces concurrent fetches of the same cache id
 }
 
 // Convert img src links to proxied links depends on enabled options.
@@ -121,6 +144,13 @@ func (p Image) Handler(w http.ResponseWriter, r *http.Request) {
 
 	query := r.URL.Query()
 	srcParam := query.Get("src")
+	// refuse a request made from a page of a site remark42 was not configured to serve before any
+	// other work, so its signed urls can't be reused as someone else's image host
+	if !p.allowedSource(r) {
+		sendImageProxyError(w, r, http.StatusForbidden, errors.New("request source is not an allowed site"),
+			"image proxy allows configured sites only", rest.ErrAssetNotFound)
+		return
+	}
 	// the handler serves only the urls remark42 signed in the comments and previews it returned, see SignURLs
 	valid, ttl := p.checkSignature(query, time.Now())
 	if !valid {
@@ -138,6 +168,11 @@ func (p Image) Handler(w http.ResponseWriter, r *http.Request) {
 		sendImageProxyError(w, r, http.StatusBadRequest, err, "can't decode image url", rest.ErrDecode)
 		return
 	}
+	thumbW, thumbH, err := p.declaredThumbSize(query)
+	if err != nil {
+		sendImageProxyError(w, r, http.StatusBadRequest, err, "invalid thumbnail size", rest.ErrDecode)
+		return
+	}
 
 	imgURL := string(src)
 	imgID, err := image.CachedImgID(imgURL)
@@ -145,13 +180,18 @@ func (p Image) Handler(w http.ResponseWriter, r *http.Request) {
 		sendImageProxyError(w, r, http.StatusBadRequest, fmt.Errorf("invalid image url"), "can't parse image url", rest.ErrAssetNotFound)
 		return
 	}
+	cacheID := thumbCacheID(imgID, thumbW, thumbH)
 
 	// compute the current-version etag once. We don't set it as a response header yet
 	// because error paths below must NOT inherit it — otherwise transient failures
 	// (4xx) would get cached alongside the 30-day Cache-Control of the success path.
 	// The etag (and Cache-Control) are set only on the 304 short-circuit and the
 	// validated 200 path.
-	etag := `"` + etagVersionPrefix + srcParam + `"`
+	etagKey := srcParam
+	if thumbW > 0 || thumbH > 0 {
+		etagKey = srcParam + ":" + strconv.Itoa(thumbW) + "x" + strconv.Itoa(thumbH)
+	}
+	etag := `"` + etagVersionPrefix + etagKey + `"`
 	// short-circuit revalidation before any cache lookup or upstream fetch: a matching
 	// current-version If-None-Match means the client already has bytes from a prior
 	// successful (post-fix, validated) 200, so a bodyless 304 is safe and avoids
@@ -165,19 +205,58 @@ func (p Image) Handler(w http.ResponseWriter, r *http.Request) {
 
 	// a stored copy is there when CacheExternal is on and a posted comment shows the image, see
 	// image.Service.SubmitExternal. A request alone never stores an image, even a signed one: a preview's url is
-	// signed too, and the image service decides what a comment keeps
-	img, _ := p.ImageService.Load(imgID)
-	if img == nil {
-		img, err = p.downloadImage(r.Context(), imgURL)
-		if err != nil {
-			log.Printf("[WARN] failed to download image: %v", err)
-			if errors.Is(err, errInvalidUpstreamContentType) {
-				sendImageProxyError(w, r, http.StatusBadRequest, fmt.Errorf("invalid content type"), "invalid content type", rest.ErrImgNotFound)
-				return
+	// signed too, and the image service decides what a comment keeps. Concurrent requests for one cache id are
+	// coalesced: the first fetches and prepares while the rest take its result instead of downloading again.
+	var img []byte
+	// the shared fetch must outlive the first caller: another request waiting on the same key would otherwise
+	// inherit a canceled context and lose an image it is still waiting for. The parent keeps its values but not
+	// its cancellation, and downloadImage applies its own timeout, so a coalesced fetch is still bounded.
+	fetchCtx := context.WithoutCancel(r.Context())
+	if p.flights == nil {
+		p.flights = &flightGroup{} // a literal-constructed proxy gets its own group; NewImage shares one
+	}
+	img, err = p.flights.do(cacheID, func() ([]byte, error) {
+		if stored, _ := p.ImageService.Load(cacheID); stored != nil {
+			return stored, nil
+		}
+		fetched, fetchErr := p.downloadImage(fetchCtx, imgURL)
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		// a non-image body is rejected with the 415 the handler maps below before the pipeline
+		// spends any decode work on it; the pipeline then guards dimensions and applies the size
+		if _, sniffErr := rest.SafeImgContentType(fetched); sniffErr != nil {
+			return nil, errInvalidImageContent
+		}
+		if fetched, fetchErr = p.makeThumbnail(fetched, thumbW, thumbH); fetchErr != nil {
+			return nil, fetchErr
+		}
+		// a requested thumbnail is cached under a size-specific id, so another request for the same
+		// declared size serves it without an upstream fetch. The original bytes keep the original id,
+		// which the image service's external fetch owns and may stage, commit or clean up itself.
+		if p.CacheExternal && cacheID != imgID {
+			if cacheErr := p.ImageService.SaveExternal(cacheID, fetched); cacheErr != nil {
+				log.Printf("[WARN] can't cache thumbnail of %s, %v", imgURL, cacheErr)
 			}
-			sendImageProxyError(w, r, http.StatusNotFound, fmt.Errorf("failed to fetch"), "can't get image", rest.ErrAssetNotFound)
+		}
+		return fetched, nil
+	})
+	if err != nil {
+		log.Printf("[WARN] failed to download image: %v", err)
+		if errors.Is(err, errInvalidUpstreamContentType) {
+			sendImageProxyError(w, r, http.StatusBadRequest, fmt.Errorf("invalid content type"), "invalid content type", rest.ErrImgNotFound)
 			return
 		}
+		if errors.Is(err, errInvalidImageContent) {
+			sendImageProxyError(w, r, http.StatusUnsupportedMediaType, err, "invalid image content", rest.ErrImgNotFound)
+			return
+		}
+		if errors.Is(err, image.ErrImageRejected) {
+			sendImageProxyError(w, r, http.StatusBadRequest, err, "can't make thumbnail", rest.ErrImgNotFound)
+			return
+		}
+		sendImageProxyError(w, r, http.StatusNotFound, fmt.Errorf("failed to fetch"), "can't get image", rest.ErrAssetNotFound)
+		return
 	}
 
 	// validate body bytes are actually an image — never trust upstream Content-Type or cache
@@ -428,6 +507,16 @@ func (p Image) transport() http.RoundTripper {
 	return t
 }
 
+// fetchSemaphore returns the channel bounding concurrent fetches. The server creates it once in
+// NewImage so every handler call shares the limit; a proxy constructed without NewImage gets a
+// per-instance channel lazily, which still keeps the single instance bounded.
+func (p Image) fetchSemaphore() chan struct{} {
+	if p.fetchSlots != nil {
+		return p.fetchSlots
+	}
+	return make(chan struct{}, maxConcurrentFetches)
+}
+
 // download an image.
 func (p Image) downloadImage(ctx context.Context, imgURL string) ([]byte, error) {
 	log.Printf("[DEBUG] downloading image %s", imgURL)
@@ -439,6 +528,17 @@ func (p Image) downloadImage(ctx context.Context, imgURL string) ([]byte, error)
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// bound the number of fetches in flight so a burst of requests can't hold a full-size body
+	// (and later its decoded raster) for each of them. A request waits for a slot without opening
+	// an upstream connection, and gives up when its own context ends.
+	slots := p.fetchSemaphore()
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		return nil, fmt.Errorf("can't download image %s: %w", imgURL, ctx.Err())
+	}
 
 	client := http.Client{
 		Timeout:   30 * time.Second,

@@ -1062,14 +1062,15 @@ func (s *ServerCommand) makeAvatarStore() (avatar.Store, error) {
 // the ones the image store holds and, when enabled, turns emoji codes into emoji. With external images cached,
 // the image store fetches the ones posted comments show through the proxy
 func (s *ServerCommand) makeCommentFormatter(imageService *image.Service) (*proxy.Image, *store.CommentFormatter) {
-	imgProxy := &proxy.Image{
+	imgProxy := proxy.NewImage(proxy.Image{
 		HTTP2HTTPS:    s.ImageProxy.HTTP2HTTPS,
 		CacheExternal: s.ImageProxy.CacheExternal,
 		RoutePath:     "/api/v1/img",
 		RemarkURL:     s.sanitizedRemarkURL(),
 		ImageService:  imageService,
 		Secret:        s.SharedSecret,
-	}
+		AllowedHosts:  s.AllowedHosts,
+	}, s.sanitizedRemarkURL())
 	if s.ImageProxy.CacheExternal {
 		imageService.FetchExternal = imgProxy.Download
 	}
